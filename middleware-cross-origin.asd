@@ -1,5 +1,5 @@
 (defsystem "middleware-cross-origin"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "middleware-protocol mixin CROSS-ORIGIN-HANDLER: 403 for a request a browser sent from another origin (Fetch Metadata, then Origin against Host) and for a Host that is not the server's (DNS rebinding), decided on policy-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"

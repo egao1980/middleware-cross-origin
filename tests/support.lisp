@@ -9,12 +9,13 @@
   (incf *inner-calls*)
   (list 200 (list :content-type "text/plain") (list "inner")))
 
-(defun env (&key (method :post) fetch-site origin host cookie (uri "/page")
+(defun env (&key (method :post) fetch-site fetch-mode origin host cookie (uri "/page")
               (remote-addr "127.0.0.1") (port 8080))
   "A Clack env; a NIL header or REMOTE-ADDR is left out."
   (let ((headers (make-hash-table :test #'equal))
         (q (position #\? uri)))
-    (loop for (name value) in (list (list "sec-fetch-site" fetch-site) (list "origin" origin)
+    (loop for (name value) in (list (list "sec-fetch-site" fetch-site)
+                                    (list "sec-fetch-mode" fetch-mode) (list "origin" origin)
                                     (list "host" host) (list "cookie" cookie))
           when value do (setf (gethash name headers) value))
     (append (list :request-method method

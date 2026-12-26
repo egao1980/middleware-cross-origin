@@ -39,14 +39,17 @@
     (ok (eq allowed ran) "the app runs only for an allowed request")
     (ok (equal (if allowed "inner" "Cross-origin request") body))))
 
-(defun %go-verdict (method fetch-site origin host)
-  "The rule as a COND (rpc-backend-htmx 0.6.0): the oracle."
-  (let ((separator (and origin (search "://" origin))))
-    (cond ((member method '(:get :head :options)) :allow)
-          (fetch-site
-           (if (or (string= fetch-site "same-origin") (string= fetch-site "none"))
-               :allow
-               :refuse))
+(defun %go-verdict (method fetch-site fetch-mode origin host)
+  "The rule as a COND (rpc-backend-htmx 0.6.0), with the GET rule of 0.2.0: the
+oracle."
+  (let ((separator (and origin (search "://" origin)))
+        (same-site-p (member fetch-site '("same-origin" "none") :test #'equal)))
+    (cond ((member method '(:get :head :options))
+           (if (and (not (eq method :options)) fetch-site (not same-site-p)
+                    fetch-mode (string/= fetch-mode "navigate"))
+               :refuse
+               :allow))
+          (fetch-site (if same-site-p :allow :refuse))
           ((null origin) :allow)
           ((and separator host
                 (string-equal origin host :start1 (+ separator 3)))
@@ -59,20 +62,73 @@
     (dolist (method '(:get :head :options :post :put :delete :patch))
       (dolist (fetch-site '(nil "" "same-origin" "none" "same-site" "cross-site"
                             "Same-Origin" "NONE" "sideways"))
-        (dolist (origin '(nil "" "null" "localhost" "http://localhost" "http://LOCALHOST"
-                          "https://localhost" "http://localhost:8080" "https://evil.example"))
-          (dolist (host '(nil "" "localhost" "localhost:8080" "LocalHost"))
-            (incf cases)
-            (let ((old (%go-verdict method fetch-site origin host))
-                  (new (if (cross-origin-refusal
-                            (cross-origin-decision handler (request :method method :fetch-site fetch-site
-                                                                    :origin origin :host host)))
-                           :refuse
-                           :allow)))
-              (unless (eq old new)
-                (push (list method fetch-site origin host old new) mismatches)))))))
-    (ok (= 2835 cases))
+        (dolist (fetch-mode '(nil "navigate" "no-cors"))
+          (dolist (origin '(nil "" "null" "localhost" "http://localhost" "http://LOCALHOST"
+                            "https://localhost" "http://localhost:8080" "https://evil.example"))
+            (dolist (host '(nil "" "localhost" "localhost:8080" "LocalHost"))
+              (incf cases)
+              (let ((old (%go-verdict method fetch-site fetch-mode origin host))
+                    (new (if (cross-origin-refusal
+                              (cross-origin-decision
+                               handler (request :method method :fetch-site fetch-site
+                                                :fetch-mode fetch-mode :origin origin :host host)))
+                             :refuse
+                             :allow)))
+                (unless (eq old new)
+                  (push (list method fetch-site fetch-mode origin host old new) mismatches))))))))
+    (ok (= 8505 cases))
     (ok (null mismatches) (format nil "mismatches: ~s" (reverse mismatches)))))
+
+(deftest-parametrize cross-origin-get
+    ((method fetch-site fetch-mode uri origin options allowed)
+     :ids '("link" "img" "fetch" "websocket" "sibling-port-fetch" "head" "options"
+            "unknown-mode" "no-mode" "no-metadata" "same-origin-fetch" "typed-url"
+            "trusted-fetch" "trusted-img-sends-no-origin" "any-origin"
+            "public-prefix" "public-path" "public-path-is-whole" "public-prefix-only"
+            "public-dot-dot" "public-is-for-get")
+     :rows '((:get "cross-site" "navigate" "/x" nil () t)
+             (:get "cross-site" "no-cors" "/x?id=1" nil () nil)
+             (:get "cross-site" "cors" "/x" "https://evil.example" () nil)
+             (:get "cross-site" "websocket" "/x" "https://evil.example" () nil)
+             (:get "same-site" "cors" "/x" "http://localhost:3000" () nil)
+             (:head "cross-site" "no-cors" "/x" nil () nil)
+             (:options "cross-site" "cors" "/x" "https://evil.example" () t)
+             (:get "cross-site" "Navigate" "/x" nil () nil)
+             (:get "cross-site" nil "/x" nil () t)
+             (:get nil nil "/x" nil () t)
+             (:get "same-origin" "cors" "/x" nil () t)
+             (:get "none" "navigate" "/x" nil () t)
+             (:get "cross-site" "cors" "/x" "https://app.example"
+                   (:trusted-origins ("https://app.example")) t)
+             (:get "cross-site" "no-cors" "/x" nil (:trusted-origins ("https://app.example")) nil)
+             (:get "cross-site" "no-cors" "/x" nil (:trusted-origins t) t)
+             (:get "cross-site" "no-cors" "/assets/a.js?v=1" nil (:public-paths ("/assets/")) t)
+             (:get "cross-site" "no-cors" "/logo.png" nil (:public-paths ("/assets/" "/logo.png")) t)
+             (:get "cross-site" "no-cors" "/logo.png/x" nil (:public-paths ("/logo.png")) nil)
+             (:get "cross-site" "no-cors" "/assets" nil (:public-paths ("/assets/")) nil)
+             (:get "cross-site" "no-cors" "/assets/../x" nil (:public-paths ("/assets/")) nil)
+             (:post "cross-site" "no-cors" "/assets/a.js" nil (:public-paths ("/assets/")) nil)))
+  (multiple-value-bind (status ran)
+      (outcome (apply #'wrap-cross-origin #'inner-app options)
+               (env :method method :fetch-site fetch-site :fetch-mode fetch-mode :uri uri
+                    :origin origin :host "localhost"))
+    (ok (= (if allowed 200 403) status))
+    (ok (eq allowed ran))))
+
+(deftest cross-origin-get-explains-itself
+  (let ((d (cross-origin-decision (guard) (request :method :get :fetch-site "cross-site"
+                                                   :fetch-mode "no-cors"))))
+    (ok (eq :origin (cross-origin-refusal d)))
+    (ok (equal "cross-origin-fetch" (rule-of d)))
+    (ok (search "not a navigation" (stack-policy:decision-feedback d)))))
+
+(deftest public-paths-option
+  (ok (null (cross-origin-handler-public-paths (guard))) "none by default")
+  (ok (equal '("/assets/") (cross-origin-handler-public-paths
+                            (guard :cross-origin-public-paths '("/assets/")))))
+  (dolist (bad '("/assets/" ("assets/") ("") (:any) t ("/a" . "b")))
+    (ok (not (typep bad 'public-paths)) (format nil "type ~s" bad))
+    (ok (signals (guard :cross-origin-public-paths bad) 'type-error) (format nil "~s" bad))))
 
 (deftest origin-refusal-explains-itself
   (let ((d (cross-origin-decision (guard) (request :origin "https://evil.example" :host "localhost"))))
