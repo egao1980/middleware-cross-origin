@@ -16,4 +16,6 @@ Clack requests, on policy-protocol (file header of cross-origin.lisp).")
            #:cross-origin-refusal
            ;; extension points
            #:cross-origin-answer
-           #:cross-origin-forbidden))
+           #:cross-origin-forbidden
+           #:cross-origin-handler-public-paths
+           #:public-paths))

@@ -28,6 +28,10 @@
 ;;;;       a list of "name" (any port) or "name:port" — every request must ask
 ;;;;         for one of these or a loopback name;
 ;;;;       :ANY — no Host rule.
+;;;;   :CROSS-ORIGIN-PUBLIC-PATHS, CROSS-ORIGIN-HANDLER-PUBLIC-PATHS, of type
+;;;;     PUBLIC-PATHS, else TYPE-ERROR: a list (default NIL) of paths other sites may
+;;;;     load with GET, such as assets: "/logo.png" is that path, "/assets/" is
+;;;;     everything under it (a path with ".." never is). Compared with :PATH-INFO.
 ;;;;
 ;;;; Per request, HANDLE :AROUND on (CROSS-ORIGIN-HANDLER CLACK-REQUEST) returns
 ;;;; (CROSS-ORIGIN-ANSWER handler request) when that is not NIL (refused, nothing
@@ -44,9 +48,16 @@
 ;;;;      has only loopback peers, and the app cannot learn the listen address
 ;;;;      (:SERVER-NAME is the Host header). No or an unreadable :REMOTE-ADDR
 ;;;;      counts as loopback.
-;;;;   Origin, the rule of Go's net/http CrossOriginProtection (Go 1.25):
-;;;;   1. :REQUEST-METHOD :GET, :HEAD or :OPTIONS (safe) → allowed. A handler that
-;;;;      changes something must not answer a GET.
+;;;;   Origin, the rule of Go's net/http CrossOriginProtection (Go 1.25), and one
+;;;;   more for GET (0.2.0, rpc-backend-htmx#43):
+;;;;   1. :REQUEST-METHOD :GET, :HEAD or :OPTIONS (safe) → allowed, except a GET or
+;;;;      HEAD with a "sec-fetch-mode" other than "navigate" and a
+;;;;      "sec-fetch-site" that rule 3 refuses, from an origin rule 2 does not
+;;;;      trust, to a path that is not public → refused: an <img>, a script's fetch
+;;;;      or a WebSocket on another page. Links, window.open, a GET form and an
+;;;;      <iframe> are navigations and pass, so a handler that changes something
+;;;;      must still not answer a GET. No Fetch Metadata → allowed. An <img> sends
+;;;;      no Origin: a listed origin does not let it through, a public path does.
 ;;;;   2. The "origin" header is one of TRUSTED-ORIGINS (STRING-EQUAL), or that is
 ;;;;      T → allowed.
 ;;;;   3. A "sec-fetch-site" header → allowed when it is exactly "same-origin" or
@@ -64,10 +75,11 @@
 ;;;; TRUSTED-ORIGINS (rule 5); one on the same machine that passes the public Host
 ;;;; on needs that name in ALLOWED-HOSTS (rule 0).
 ;;;;
-;;;; Rules 0, 3 and 5 are the policy-protocol policy CROSS-ORIGIN-POLICY, ids
-;;;; "host-not-allowed", "fetch-site-not-same-origin", "origin-not-host"; the rest
-;;;; is its default permit. Header values never become facts (policy names are
-;;;; case-folded; rule 3 is not): each test is made here, only its result is one.
+;;;; Rules 0, 1, 3 and 5 are the policy-protocol policy CROSS-ORIGIN-POLICY, ids
+;;;; "host-not-allowed", "cross-origin-fetch", "fetch-site-not-same-origin",
+;;;; "origin-not-host"; the rest is its default permit. Header values never become
+;;;; facts (policy names are case-folded; rule 3 is not): each test is made here,
+;;;; only its result is one.
 ;;;;
 ;;;; (CROSS-ORIGIN-DECISION handler request) → the policy decision for REQUEST.
 ;;;; (CROSS-ORIGIN-REFUSAL decision) → NIL (allowed), :HOST or :ORIGIN.
@@ -76,8 +88,8 @@
 ;;;; CROSS-ORIGIN-FORBIDDEN handler request decision → the refusal. Default: 403,
 ;;;;   text/plain, "Host not allowed" or "Cross-origin request". It never echoes a
 ;;;;   header value.
-;;;; (WRAP-CROSS-ORIGIN app &key trusted-origins allowed-hosts) → a Clack app:
-;;;;   APP behind a CROSS-ORIGIN-HANDLER with these options.
+;;;; (WRAP-CROSS-ORIGIN app &key trusted-origins allowed-hosts public-paths) → a
+;;;;   Clack app: APP behind a CROSS-ORIGIN-HANDLER with these options.
 
 (in-package #:middleware-cross-origin)
 
@@ -125,20 +137,35 @@ no path, no userinfo, no wildcard."
   "NIL, :ANY or a list of \"name\" / \"name:port\" strings."
   '(satisfies %allowed-hosts-p))
 
+(defun %public-paths-p (object)
+  (and (%proper-list-p object)
+       (every (lambda (path)
+                (and (stringp path) (plusp (length path)) (char= #\/ (char path 0))))
+              object)))
+
+(deftype public-paths ()
+  "A list of paths, each starting with \"/\"."
+  '(satisfies %public-paths-p))
+
 (defclass cross-origin-handler (handler)
   ((%trusted-origins :initarg :cross-origin-trusted-origins :initform nil
                      :reader cross-origin-handler-trusted-origins)
    (%allowed-hosts :initarg :cross-origin-allowed-hosts :initform nil
                    :reader cross-origin-handler-allowed-hosts)
+   (%public-paths :initarg :cross-origin-public-paths :initform nil
+                  :reader cross-origin-handler-public-paths)
    (%host-guard :initform nil :reader %handler-host-guard))
   (:documentation "Mixin refusing (403) a Clack request from another origin or for a
 Host that is not the server's (file header)."))
 
 (defmethod initialize-instance :after ((handler cross-origin-handler) &key)
-  (with-slots ((origins %trusted-origins) (hosts %allowed-hosts) (guard %host-guard)) handler
+  (with-slots ((origins %trusted-origins) (hosts %allowed-hosts) (paths %public-paths)
+               (guard %host-guard))
+      handler
     (check-type origins trusted-origins
                 "NIL, T or a list of origins, each scheme://host or scheme://host:port")
     (check-type hosts allowed-hosts "NIL, :ANY or a list of \"name\" / \"name:port\" strings")
+    (check-type paths public-paths "a list of paths, each starting with \"/\"")
     (setf guard (%host-guard hosts))))
 
 ;;; The Host rule
@@ -181,6 +208,10 @@ Host that is not the server's (file header)."))
           :when (and (not (host-refused)) (unsafe-method) (not (origin-trusted))
                      (fetch-site) (not (fetch-site-trusted)))
           :feedback "Sec-Fetch-Site is neither same-origin nor none")
+  (forbid :id "cross-origin-fetch"
+          :when (and (not (host-refused)) (not-navigation) (not (origin-trusted))
+                     (fetch-site) (not (fetch-site-trusted)))
+          :feedback "a GET from another origin that is not a navigation (Sec-Fetch-Mode)")
   (forbid :id "origin-not-host"
           :when (and (not (host-refused)) (unsafe-method) (not (origin-trusted))
                      (not (fetch-site)) (origin) (not (origin-host-matches)))
@@ -189,16 +220,34 @@ Host that is not the server's (file header)."))
 (defun %safe-method-p (method)
   (member method '(:get :head :options)))
 
+(defun %public-path-p (handler path)
+  "True when PATH, a request's :PATH-INFO, is under one of HANDLER's public paths
+(file header)."
+  (and (stringp path)
+       (not (search ".." path))
+       (some (lambda (public)
+               (if (char= #\/ (char public (1- (length public))))
+                   (and (<= (length public) (length path))
+                        (string= public path :end2 (length public)))
+                   (string= public path)))
+             (cross-origin-handler-public-paths handler))))
+
 (defun %facts (handler env)
   "The policy's context facts for ENV (file header)."
-  (let* ((fetch-site (%header env "sec-fetch-site"))
+  (let* ((method (getf env :request-method))
+         (fetch-site (%header env "sec-fetch-site"))
+         (fetch-mode (%header env "sec-fetch-mode"))
          (origin (%header env "origin"))
          (host (%header env "host"))
          (trusted (cross-origin-handler-trusted-origins handler))
          (separator (and origin (search "://" origin))))
     (append
      (when (%host-refused-p handler env) (list '(host-refused)))                ; 0.
-     (unless (%safe-method-p (getf env :request-method)) (list '(unsafe-method))) ; 1.
+     (unless (%safe-method-p method) (list '(unsafe-method)))                   ; 1.
+     (when (and (member method '(:get :head))
+                fetch-mode (string/= fetch-mode "navigate")
+                (not (%public-path-p handler (getf env :path-info))))
+       (list '(not-navigation)))
      (when (or (eq trusted t)                                                   ; 2.
                (and origin (member origin trusted :test #'string-equal)))
        (list '(origin-trusted)))
@@ -245,9 +294,9 @@ Host that is not the server's (file header)."))
 
 (defmethod cross-origin-answer ((handler cross-origin-handler) (request clack-request))
   (let ((facts (%facts handler (clack-request-env request))))
-    ;; Neither fact: rule 1 without a policy run, for every GET.
-    (when (or (member '(host-refused) facts :test #'equal)
-              (member '(unsafe-method) facts :test #'equal))
+    ;; None of these facts: allowed without a policy run (a followed link, a
+    ;; GET with no Fetch Metadata).
+    (when (intersection '((host-refused) (unsafe-method) (not-navigation)) facts :test #'equal)
       (let ((decision (%decide facts)))
         (when (cross-origin-refusal decision)
           (cross-origin-forbidden handler request decision))))))
@@ -257,9 +306,10 @@ Host that is not the server's (file header)."))
   (or (cross-origin-answer handler request)
       (call-next-method)))
 
-(defun wrap-cross-origin (app &key trusted-origins allowed-hosts)
+(defun wrap-cross-origin (app &key trusted-origins allowed-hosts public-paths)
   "A Clack app: APP behind a CROSS-ORIGIN-HANDLER (file header)."
   (clack-app (make-handler '(cross-origin-handler clack-handler)
                            :app app
                            :cross-origin-trusted-origins trusted-origins
-                           :cross-origin-allowed-hosts allowed-hosts)))
+                           :cross-origin-allowed-hosts allowed-hosts
+                           :cross-origin-public-paths public-paths)))
